@@ -1,0 +1,300 @@
+import { useState } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import {
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
+  LineChart, Line, Legend,
+} from 'recharts'
+import { apiFetch } from '@/lib/api'
+import { Button } from '@/components/ui/button'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { PageHeader } from '@/components/page-header'
+import { Tooltip as HoverTooltip } from '@/components/tooltip'
+import { formatSqliteUtcToLocalTime } from '@/lib/utils'
+
+type TimeRange = '24h' | '7d' | '30d'
+
+function formatTokens(n?: number): string {
+  if (!n) return '0'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
+  return String(n)
+}
+
+function Stat({ label, value, hint, className }: { label: string; value: string | number; hint?: string; className?: string }) {
+  const card = (
+    <div className="rounded-3xl border bg-card px-4 py-3">
+      <p className="text-[11px] text-muted-foreground uppercase tracking-wider">{label}</p>
+      <p className={`text-xl font-semibold tabular-nums mt-1 ${className ?? ''}`}>{value}</p>
+    </div>
+  )
+  // Same portal tooltip as the routing strategy chips. Opens BELOW the card:
+  // the stats row sits right under the sticky navbar.
+  return hint ? <HoverTooltip text={hint} side="bottom" className="block">{card}</HoverTooltip> : card
+}
+
+function Panel({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="rounded-3xl border bg-card">
+      <div className="px-4 py-3 border-b">
+        <h3 className="text-sm font-medium">{title}</h3>
+      </div>
+      <div className="p-4">{children}</div>
+    </div>
+  )
+}
+
+const axisStyle = { fontSize: 11, fill: 'var(--muted-foreground)' } as const
+const gridStyle = 'var(--border)'
+const primaryFill = 'var(--foreground)'
+
+export default function AnalyticsPage() {
+  const [range, setRange] = useState<TimeRange>('7d')
+
+  const { data: summary } = useQuery({
+    queryKey: ['analytics', 'summary', range],
+    queryFn: () => apiFetch<any>(`/api/analytics/summary?range=${range}`),
+  })
+
+  const { data: byPlatform = [] } = useQuery({
+    queryKey: ['analytics', 'by-platform', range],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/by-platform?range=${range}`),
+  })
+
+  const { data: timeline = [] } = useQuery({
+    queryKey: ['analytics', 'timeline', range],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/timeline?range=${range}`),
+  })
+
+  const { data: byModel = [] } = useQuery({
+    queryKey: ['analytics', 'by-model', range],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/by-model?range=${range}`),
+  })
+
+  const { data: errors = [] } = useQuery({
+    queryKey: ['analytics', 'errors', range],
+    queryFn: () => apiFetch<any[]>(`/api/analytics/errors?range=${range}`),
+  })
+
+  const { data: errorDist } = useQuery({
+    queryKey: ['analytics', 'error-distribution', range],
+    queryFn: () => apiFetch<{ byCategory: any[]; byPlatform: any[]; detailed: any[] }>(`/api/analytics/error-distribution?range=${range}`),
+  })
+
+  // Savings card shows ONE stable monthly figure regardless of the selected
+  // range: the last-30-days data projected to a full month from its actual
+  // span (a young install with 2 days of data shows 15x its 2-day total).
+  // Once 30 days of history exist the real total shows as-is. The hover
+  // hint carries the selected period's actual amount and the projection
+  // basis. Querying 30d separately is free: react-query shares the cache
+  // with the 30d tab.
+  const { data: summary30 } = useQuery({
+    queryKey: ['analytics', 'summary', '30d'],
+    queryFn: () => apiFetch<any>(`/api/analytics/summary?range=30d`),
+  })
+  const actualSavings = summary?.estimatedCostSavings ?? 0
+  const baseSavings = summary30?.estimatedCostSavings ?? 0
+  const spanDays = (() => {
+    if (!summary30?.firstRequestAt) return 30
+    // SQLite stores UTC "YYYY-MM-DD HH:MM:SS"
+    const first = new Date(summary30.firstRequestAt.replace(' ', 'T') + 'Z').getTime()
+    const days = (Date.now() - first) / 86_400_000
+    if (!Number.isFinite(days)) return 30
+    return Math.min(Math.max(days, 1 / 24), 30)
+  })()
+  const extrapolated = spanDays < 29.5
+  const savings30d = extrapolated ? baseSavings * (30 / spanDays) : baseSavings
+  const rangeLabel = range === '24h' ? '24 小时' : range === '7d' ? '7 天' : '30 天'
+  const spanLabel = spanDays >= 2 ? `${Math.round(spanDays)} 天` : `${Math.max(1, Math.round(spanDays * 24))} 小时`
+  const savingsHint =
+    `过去 ${rangeLabel} 实际节省了 $${actualSavings.toFixed(2)}。这是同样 Token 量在付费 API 上按模型计价后的估算成本。` +
+    (extrapolated
+      ? `当前显示值会根据最近 ${spanLabel} 的用量节奏，推算成完整 30 天。`
+      : `当前显示值是真实的 30 天合计。`)
+
+  // Pinned = the client named a specific model instead of auto-routing.
+  // Honored = that model actually served it (the rest failed over).
+  const pinned = summary?.pinnedRequests ?? 0
+  const pinHonored = summary?.pinHonoredRequests ?? 0
+  const requestsHint = pinned > 0
+    ? `其中 ${pinned} 次请求指定了具体模型名。${pinHonored} 次由指定模型处理，${pinned - pinHonored} 次回退到了其他模型，其余请求为自动路由。`
+    : '该时间段内所有请求都是自动路由，没有客户端按名称固定具体模型。'
+
+  return (
+    <div>
+      <PageHeader
+        title="统计"
+        description="查看请求量、延迟、Token 用量和失败情况。"
+        actions={
+          <div className="flex gap-1 rounded-lg border p-0.5">
+            {(['24h', '7d', '30d'] as TimeRange[]).map(r => (
+              <Button
+                key={r}
+                variant={range === r ? 'secondary' : 'ghost'}
+                size="xs"
+                onClick={() => setRange(r)}
+              >
+                {r}
+              </Button>
+            ))}
+          </div>
+        }
+      />
+
+      <div className="space-y-6">
+        {/* Summary stats */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          <Stat label="请求数" value={summary?.totalRequests ?? 0} hint={requestsHint} />
+          <Stat label="成功率" value={`${summary?.successRate ?? 0}%`} />
+          <Stat label="输入 Token" value={formatTokens(summary?.totalInputTokens)} />
+          <Stat label="输出 Token" value={formatTokens(summary?.totalOutputTokens)} />
+          <Stat label="平均延迟" value={`${summary?.avgLatencyMs ?? 0} ms`} />
+          {/* Priced per request at the served model's paid-API equivalent
+              rate (not a flat frontier-model rate) — see db/model-pricing.ts.
+              The value is a 30-day projection; the hover hint tells the whole
+              story (actual period amount + whether it was extrapolated). */}
+          <Stat label="预计节省" value={`$${savings30d.toFixed(2)}`} hint={savingsHint} />
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <Panel title="各提供商请求数">
+            {byPlatform.length === 0 ? (
+              <p className="text-sm text-muted-foreground text-center py-8">暂无数据</p>
+            ) : (
+              <ResponsiveContainer width="100%" height={240}>
+                <BarChart data={byPlatform} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="2 4" stroke={gridStyle} />
+                  <XAxis dataKey="platform" tick={axisStyle} tickLine={false} axisLine={{ stroke: gridStyle }} />
+                  <YAxis tick={axisStyle} tickLine={false} axisLine={false} />
+                  <Tooltip contentStyle={{ backgroundColor: 'var(--popover)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12 }} />
+                  <Bar dataKey="requests" fill={primaryFill} radius={[3, 3, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </Panel>
+
+          <Panel title="各提供商平均延迟">
+            {byPlatform.length === 0 ? (
+              <p className="text-sm text-muted-foreground text-center py-8">暂无数据</p>
+            ) : (
+              <ResponsiveContainer width="100%" height={240}>
+                <BarChart data={byPlatform} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="2 4" stroke={gridStyle} />
+                  <XAxis dataKey="platform" tick={axisStyle} tickLine={false} axisLine={{ stroke: gridStyle }} />
+                  <YAxis unit="ms" tick={axisStyle} tickLine={false} axisLine={false} />
+                  <Tooltip contentStyle={{ backgroundColor: 'var(--popover)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12 }} />
+                  <Bar dataKey="avgLatencyMs" name="延迟 (ms)" fill="var(--muted-foreground)" radius={[3, 3, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </Panel>
+
+          <div className="lg:col-span-2">
+            <Panel title="请求趋势">
+              {timeline.length === 0 ? (
+                <p className="text-sm text-muted-foreground text-center py-8">暂无数据</p>
+              ) : (
+                <ResponsiveContainer width="100%" height={240}>
+                  <LineChart data={timeline} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="2 4" stroke={gridStyle} />
+                    <XAxis dataKey="timestamp" tick={axisStyle} tickLine={false} axisLine={{ stroke: gridStyle }} />
+                    <YAxis tick={axisStyle} tickLine={false} axisLine={false} />
+                    <Tooltip contentStyle={{ backgroundColor: 'var(--popover)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12 }} />
+                    <Legend wrapperStyle={{ fontSize: 12 }} iconType="line" />
+                    <Line type="monotone" dataKey="successCount" name="成功" stroke={primaryFill} strokeWidth={1.5} dot={false} />
+                    <Line type="monotone" dataKey="failureCount" name="失败" stroke="var(--destructive)" strokeWidth={1.5} dot={false} />
+                  </LineChart>
+              </ResponsiveContainer>
+            )}
+          </Panel>
+          </div>
+
+          <div className="lg:col-span-2">
+            <Panel title="按模型拆分">
+              {byModel.length === 0 ? (
+                <p className="text-sm text-muted-foreground text-center py-8">暂无数据</p>
+              ) : (
+                <div className="max-h-[360px] overflow-y-auto -mx-4">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="pl-4">模型</TableHead>
+                        <TableHead>提供商</TableHead>
+                        <TableHead className="text-right">请求数</TableHead>
+                        <TableHead className="text-right">固定请求</TableHead>
+                        <TableHead className="text-right">成功率</TableHead>
+                        <TableHead className="text-right">延迟</TableHead>
+                        <TableHead className="text-right">输入 Token</TableHead>
+                        <TableHead className="text-right">输出 Token</TableHead>
+                        <TableHead className="text-right pr-4">节省</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {byModel.map((m: any, i: number) => (
+                        <TableRow key={i}>
+                          <TableCell className="pl-4 text-sm font-medium">{m.displayName}</TableCell>
+                          <TableCell className="text-xs text-muted-foreground">{m.platform}</TableCell>
+                          <TableCell className="text-right tabular-nums">{m.requests}</TableCell>
+                          <TableCell className="text-right tabular-nums">{m.pinnedRequests > 0 ? m.pinnedRequests : '—'}</TableCell>
+                          <TableCell className="text-right tabular-nums">{m.successRate}%</TableCell>
+                          <TableCell className="text-right tabular-nums">{m.avgLatencyMs} ms</TableCell>
+                          <TableCell className="text-right tabular-nums">{formatTokens(m.totalInputTokens)}</TableCell>
+                          <TableCell className="text-right tabular-nums">{formatTokens(m.totalOutputTokens)}</TableCell>
+                          <TableCell className="text-right tabular-nums pr-4">${(m.estimatedCost ?? 0).toFixed(2)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
+            </Panel>
+          </div>
+
+          <Panel title="各提供商错误数">
+            {!errorDist?.byPlatform?.length ? (
+              <p className="text-sm text-muted-foreground text-center py-8">暂无错误</p>
+            ) : (
+              <ResponsiveContainer width="100%" height={240}>
+                <BarChart data={errorDist.byPlatform} margin={{ top: 6, right: 6, left: -12, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="2 4" stroke={gridStyle} />
+                  <XAxis dataKey="platform" tick={axisStyle} tickLine={false} axisLine={{ stroke: gridStyle }} />
+                  <YAxis tick={axisStyle} tickLine={false} axisLine={false} />
+                  <Tooltip contentStyle={{ backgroundColor: 'var(--popover)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12 }} />
+                  <Bar dataKey="count" fill="var(--destructive)" radius={[3, 3, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </Panel>
+
+          <Panel title="最近错误">
+            {errors.length === 0 ? (
+              <p className="text-sm text-muted-foreground text-center py-8">暂无错误</p>
+            ) : (
+              <div className="max-h-[240px] overflow-y-auto -mx-4">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead className="pl-4">提供商</TableHead>
+                      <TableHead>错误信息</TableHead>
+                      <TableHead className="text-right pr-4">时间</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {errors.slice(0, 20).map((e: any) => (
+                      <TableRow key={e.id}>
+                        <TableCell className="pl-4 text-xs">{e.platform}</TableCell>
+                        <TableCell className="text-xs max-w-[200px] truncate">{e.error}</TableCell>
+                        <TableCell className="text-right text-xs text-muted-foreground tabular-nums pr-4">
+                          {formatSqliteUtcToLocalTime(e.createdAt, { hour: '2-digit', minute: '2-digit' })}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </Panel>
+        </div>
+      </div>
+    </div>
+  )
+}
